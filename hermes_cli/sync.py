@@ -9,6 +9,7 @@ secrets.
 from __future__ import annotations
 
 import hashlib
+import copy
 import json
 import os
 import platform
@@ -305,9 +306,10 @@ def export_profile_sync(
             _copy_file(soul_src, soul_dst)
             result.files_written.append("soul/SOUL.md")
 
-    memory_entries = _load_memory_entries(out_dir / "memory" / "entries.jsonl")
-    memory_entries.update(
-        _extract_local_memory_entries(hermes_home, device_id, result.warnings)
+    memory_entries = _merge_memory_entries(
+        _load_memory_entries(out_dir / "memory" / "entries.jsonl"),
+        _extract_local_memory_entries(hermes_home, device_id, result.warnings),
+        result.warnings,
     )
     _write_memory_entries(out_dir / "memory" / "entries.jsonl", memory_entries)
     result.files_written.append("memory/entries.jsonl")
@@ -366,12 +368,23 @@ def import_profile_sync(
 
     local_config = _read_raw_config_from_home(hermes_home)
     remote_config = _compose_remote_config(source_dir, device_id)
-    merged_config = _deep_merge_dicts(local_config, remote_config)
+    merged_config, config_conflicts, conflict_paths = _merge_config_with_conflicts(
+        local_config,
+        remote_config,
+    )
     if local_config or remote_config:
         _queue_yaml_write(
             result,
             hermes_home / "config.yaml",
             merged_config,
+            hermes_home=hermes_home,
+        )
+    if config_conflicts:
+        _queue_config_conflict(
+            result,
+            hermes_home / "config.yaml",
+            config_conflicts,
+            conflict_paths,
             hermes_home=hermes_home,
         )
 
@@ -385,8 +398,11 @@ def import_profile_sync(
             conflict_suffix=".sync-conflict",
         )
 
-    memory_entries = _load_memory_entries(source_dir / "memory" / "entries.jsonl")
-    memory_entries.update(_extract_local_memory_entries(hermes_home, device_id, result.warnings))
+    memory_entries = _merge_memory_entries(
+        _load_memory_entries(source_dir / "memory" / "entries.jsonl"),
+        _extract_local_memory_entries(hermes_home, device_id, result.warnings),
+        result.warnings,
+    )
     rendered_memory = _render_memory_entries(memory_entries)
     for rel_path, content in rendered_memory.items():
         _queue_text_write(
@@ -1054,6 +1070,79 @@ def _deep_merge_dicts(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str
     return merged
 
 
+def _merge_config_with_conflicts(
+    local: dict[str, Any],
+    remote: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    merged, conflicts, paths = _merge_config_node(local, remote, ("config",))
+    return merged if isinstance(merged, dict) else {}, conflicts if isinstance(conflicts, dict) else {}, paths
+
+
+def _merge_config_node(
+    local: Any,
+    remote: Any,
+    path: tuple[str, ...],
+) -> tuple[Any, Any, list[str]]:
+    if remote is _MISSING:
+        return copy.deepcopy(local), _MISSING, []
+    if local is _MISSING:
+        return copy.deepcopy(remote), _MISSING, []
+    if local == remote:
+        return copy.deepcopy(local), _MISSING, []
+    if isinstance(local, dict) and isinstance(remote, dict):
+        merged: dict[str, Any] = {}
+        conflicts: dict[str, Any] = {}
+        conflict_paths: list[str] = []
+        keys = list(local.keys()) + [key for key in remote.keys() if key not in local]
+        for key in keys:
+            child_local = local.get(key, _MISSING)
+            child_remote = remote.get(key, _MISSING)
+            child_merged, child_conflict, child_paths = _merge_config_node(
+                child_local,
+                child_remote,
+                path + (str(key),),
+            )
+            if child_merged is not _MISSING:
+                merged[key] = child_merged
+            if child_conflict is not _MISSING:
+                conflicts[key] = child_conflict
+            conflict_paths.extend(child_paths)
+        return merged, conflicts if conflicts else _MISSING, conflict_paths
+    return copy.deepcopy(local), copy.deepcopy(remote), [".".join(path)]
+
+
+def _queue_config_conflict(
+    result: SyncResult,
+    target: Path,
+    conflict_data: dict[str, Any],
+    conflict_paths: list[str],
+    *,
+    hermes_home: Path,
+) -> None:
+    text = yaml.safe_dump(
+        conflict_data,
+        sort_keys=False,
+        default_flow_style=False,
+        allow_unicode=True,
+    )
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+    conflict_target = target.with_name(f"{target.name}.sync-conflict-{digest}")
+    _queue_text_write(
+        result,
+        conflict_target,
+        text,
+        hermes_home=hermes_home,
+        action="write_conflict",
+        source="remote config values",
+    )
+    shown_paths = ", ".join(conflict_paths[:5])
+    extra = "" if len(conflict_paths) <= 5 else f", +{len(conflict_paths) - 5} more"
+    result.warnings.append(
+        f"Config conflicts at {shown_paths}{extra}; kept local values and wrote remote "
+        f"values to {_display_local_path(conflict_target, hermes_home)}"
+    )
+
+
 def _extract_local_memory_entries(
     hermes_home: Path,
     device_id: str,
@@ -1118,25 +1207,84 @@ def _load_memory_entries(path: Path) -> dict[str, dict[str, Any]]:
     return entries
 
 
+def _merge_memory_entries(
+    remote_entries: dict[str, dict[str, Any]],
+    local_entries: dict[str, dict[str, Any]],
+    warnings: list[str],
+) -> dict[str, dict[str, Any]]:
+    merged = {key: copy.deepcopy(value) for key, value in remote_entries.items()}
+    for entry_id, local_entry in local_entries.items():
+        remote_entry = merged.get(entry_id)
+        if remote_entry is None:
+            merged[entry_id] = copy.deepcopy(local_entry)
+            continue
+        merged[entry_id] = _choose_memory_entry(entry_id, remote_entry, local_entry, warnings)
+    return merged
+
+
+def _choose_memory_entry(
+    entry_id: str,
+    remote_entry: dict[str, Any],
+    local_entry: dict[str, Any],
+    warnings: list[str],
+) -> dict[str, Any]:
+    remote_ts = _memory_entry_timestamp(remote_entry)
+    local_ts = _memory_entry_timestamp(local_entry)
+    if remote_ts > local_ts:
+        return copy.deepcopy(remote_entry)
+    if local_ts > remote_ts:
+        return copy.deepcopy(local_entry)
+    if bool(remote_entry.get("deleted")) and not bool(local_entry.get("deleted")):
+        return copy.deepcopy(remote_entry)
+    if bool(local_entry.get("deleted")) and not bool(remote_entry.get("deleted")):
+        return copy.deepcopy(local_entry)
+    if (
+        remote_entry.get("target") != local_entry.get("target")
+        or remote_entry.get("content") != local_entry.get("content")
+    ):
+        warnings.append(
+            f"Memory entry {entry_id} has conflicting content with the same id; kept local entry"
+        )
+        return copy.deepcopy(local_entry)
+    return copy.deepcopy(local_entry)
+
+
+def _memory_entry_timestamp(entry: dict[str, Any]) -> datetime:
+    for key in ("updated_at", "created_at"):
+        value = entry.get(key)
+        if not isinstance(value, str) or not value:
+            continue
+        normalized = value.replace("Z", "+00:00")
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed
+    return datetime.min.replace(tzinfo=timezone.utc)
+
+
 def _write_memory_entries(path: Path, entries: dict[str, dict[str, Any]]) -> None:
     lines = [
         json.dumps(entries[key], sort_keys=True, ensure_ascii=False)
         for key in sorted(entries)
-        if not entries[key].get("deleted")
     ]
     _atomic_text_write(path, "\n".join(lines) + ("\n" if lines else ""))
 
 
 def _render_memory_entries(entries: dict[str, dict[str, Any]]) -> dict[Path, str]:
     by_target = {"memory": [], "user": []}
+    seen_by_target = {"memory": set(), "user": set()}
     for key in sorted(entries):
         entry = entries[key]
         if entry.get("deleted"):
             continue
         target = entry.get("target")
         content = str(entry.get("content", "")).strip()
-        if target in by_target and content:
+        if target in by_target and content and content not in seen_by_target[target]:
             by_target[target].append(content)
+            seen_by_target[target].add(content)
 
     rendered: dict[Path, str] = {}
     if by_target["memory"]:

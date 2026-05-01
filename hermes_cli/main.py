@@ -8951,6 +8951,16 @@ Examples:
         "--device-id",
         help="Device identifier for device-local config (default: derived from host)",
     )
+    sync_export.add_argument(
+        "--include-secrets",
+        action="store_true",
+        help="Encrypt and export .env to secrets/.env.age (explicit opt-in)",
+    )
+    sync_export.add_argument(
+        "--secrets-passphrase-env",
+        default="HERMES_SYNC_PASSPHRASE",
+        help="Environment variable containing the encrypted secrets passphrase",
+    )
 
     sync_import = sync_subparsers.add_parser(
         "import",
@@ -8970,6 +8980,16 @@ Examples:
     sync_import.add_argument(
         "--device-id",
         help="Device identifier for device-local config (default: derived from host)",
+    )
+    sync_import.add_argument(
+        "--include-secrets",
+        action="store_true",
+        help="Decrypt and import secrets/.env.age to .env (explicit opt-in)",
+    )
+    sync_import.add_argument(
+        "--secrets-passphrase-env",
+        default="HERMES_SYNC_PASSPHRASE",
+        help="Environment variable containing the encrypted secrets passphrase",
     )
 
     sync_doctor = sync_subparsers.add_parser(

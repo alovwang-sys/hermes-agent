@@ -8,6 +8,7 @@ secrets.
 
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
@@ -37,6 +38,9 @@ DEFAULT_SYNC_BRANCH = "main"
 SYNC_CONFIG_RELATIVE = Path("sync/config.yaml")
 SYNC_REPO_RELATIVE = Path("sync/repo")
 SYNC_AUTOMATION_STATE_RELATIVE = Path("sync/automation_state.json")
+SECRETS_FORMAT = "hermes-profile-sync-env"
+SECRETS_VERSION = 1
+DEFAULT_SECRETS_PASSPHRASE_ENV = "HERMES_SYNC_PASSPHRASE"
 
 _MISSING = object()
 
@@ -194,6 +198,12 @@ def run_sync(args) -> None:
             result = export_profile_sync(
                 Path(args.out),
                 device_id=getattr(args, "device_id", None),
+                include_secrets=bool(getattr(args, "include_secrets", False)),
+                secrets_passphrase_env=getattr(
+                    args,
+                    "secrets_passphrase_env",
+                    DEFAULT_SECRETS_PASSPHRASE_ENV,
+                ),
             )
             _print_export_result(result)
             if not result.ok:
@@ -205,6 +215,12 @@ def run_sync(args) -> None:
                 Path(getattr(args, "source_dir")),
                 dry_run=bool(getattr(args, "dry_run", False)),
                 device_id=getattr(args, "device_id", None),
+                include_secrets=bool(getattr(args, "include_secrets", False)),
+                secrets_passphrase_env=getattr(
+                    args,
+                    "secrets_passphrase_env",
+                    DEFAULT_SECRETS_PASSPHRASE_ENV,
+                ),
             )
             _print_plan_result(result, dry_run=bool(getattr(args, "dry_run", False)))
             if not result.ok:
@@ -279,6 +295,8 @@ def export_profile_sync(
     *,
     hermes_home: Path | None = None,
     device_id: str | None = None,
+    include_secrets: bool = False,
+    secrets_passphrase_env: str = DEFAULT_SECRETS_PASSPHRASE_ENV,
 ) -> SyncResult:
     """Export portable Hermes profile state into *out_dir*."""
     hermes_home = hermes_home or get_hermes_home()
@@ -338,6 +356,14 @@ def export_profile_sync(
     )
     result.files_written.extend(f"skins/{item['path']}" for item in skin_manifest)
 
+    if include_secrets:
+        _export_encrypted_env(
+            result,
+            hermes_home=hermes_home,
+            out_dir=out_dir,
+            passphrase_env=secrets_passphrase_env,
+        )
+
     manifest = {
         "format": SYNC_FORMAT,
         "version": SYNC_VERSION,
@@ -359,6 +385,8 @@ def import_profile_sync(
     hermes_home: Path | None = None,
     device_id: str | None = None,
     dry_run: bool = False,
+    include_secrets: bool = False,
+    secrets_passphrase_env: str = DEFAULT_SECRETS_PASSPHRASE_ENV,
 ) -> SyncResult:
     """Import portable profile state from *source_dir* into HERMES_HOME."""
     hermes_home = hermes_home or get_hermes_home()
@@ -428,6 +456,14 @@ def import_profile_sync(
         hermes_home=hermes_home,
         skip_names={"manifest.yaml"},
     )
+
+    if include_secrets:
+        _queue_encrypted_env_import(
+            result,
+            source_dir=source_dir,
+            hermes_home=hermes_home,
+            passphrase_env=secrets_passphrase_env,
+        )
 
     if result.ok and not dry_run:
         _apply_plan(result)
@@ -803,6 +839,132 @@ def _read_sync_automation_state(hermes_home: Path) -> dict[str, Any]:
 def _write_sync_automation_state(hermes_home: Path, state: dict[str, Any]) -> None:
     path = hermes_home / SYNC_AUTOMATION_STATE_RELATIVE
     _atomic_text_write(path, json.dumps(state, sort_keys=True) + "\n")
+
+
+def _export_encrypted_env(
+    result: SyncResult,
+    *,
+    hermes_home: Path,
+    out_dir: Path,
+    passphrase_env: str,
+) -> None:
+    env_path = hermes_home / ".env"
+    if not env_path.exists():
+        result.warnings.append("Skipped encrypted secrets export because .env does not exist")
+        return
+    try:
+        plaintext = env_path.read_text(encoding="utf-8")
+        encrypted = _encrypt_secrets_text(plaintext, _secrets_passphrase(passphrase_env))
+    except SyncError as exc:
+        result.errors.append(str(exc))
+        return
+    except OSError as exc:
+        result.errors.append(f"could not read .env for encrypted secrets export: {exc}")
+        return
+    secrets_path = out_dir / "secrets" / ".env.age"
+    _atomic_text_write(secrets_path, encrypted)
+    result.files_written.append("secrets/.env.age")
+
+
+def _queue_encrypted_env_import(
+    result: SyncResult,
+    *,
+    source_dir: Path,
+    hermes_home: Path,
+    passphrase_env: str,
+) -> None:
+    secrets_path = source_dir / "secrets" / ".env.age"
+    if not secrets_path.exists():
+        result.warnings.append("Skipped encrypted secrets import because secrets/.env.age is missing")
+        return
+    try:
+        plaintext = _decrypt_secrets_text(
+            secrets_path.read_text(encoding="utf-8"),
+            _secrets_passphrase(passphrase_env),
+        )
+    except SyncError as exc:
+        result.ok = False
+        result.errors.append(str(exc))
+        return
+    except OSError as exc:
+        result.ok = False
+        result.errors.append(f"could not read encrypted secrets file: {exc}")
+        return
+    _queue_text_write(
+        result,
+        hermes_home / ".env",
+        plaintext,
+        hermes_home=hermes_home,
+        source="secrets/.env.age",
+    )
+
+
+def _secrets_passphrase(passphrase_env: str) -> str:
+    env_name = (passphrase_env or DEFAULT_SECRETS_PASSPHRASE_ENV).strip()
+    if not env_name:
+        raise SyncError("encrypted secrets passphrase env var name cannot be empty")
+    passphrase = os.environ.get(env_name, "")
+    if not passphrase:
+        raise SyncError(
+            f"encrypted secrets sync requires passphrase in ${env_name}; "
+            "set it in the process environment and rerun with --include-secrets"
+        )
+    return passphrase
+
+
+def _encrypt_secrets_text(plaintext: str, passphrase: str) -> str:
+    salt = os.urandom(16)
+    fernet = _secrets_fernet(passphrase, salt)
+    token = fernet.encrypt(plaintext.encode("utf-8")).decode("ascii")
+    envelope = {
+        "format": SECRETS_FORMAT,
+        "version": SECRETS_VERSION,
+        "cipher": "fernet-aes128-cbc-hmac-sha256",
+        "kdf": "pbkdf2-hmac-sha256",
+        "iterations": 390_000,
+        "salt": base64.urlsafe_b64encode(salt).decode("ascii"),
+        "ciphertext": token,
+    }
+    return yaml.safe_dump(envelope, sort_keys=False)
+
+
+def _decrypt_secrets_text(encrypted: str, passphrase: str) -> str:
+    try:
+        envelope = yaml.safe_load(encrypted) or {}
+    except yaml.YAMLError as exc:
+        raise SyncError(f"invalid encrypted secrets envelope: {exc}") from exc
+    if not isinstance(envelope, dict):
+        raise SyncError("invalid encrypted secrets envelope: expected mapping")
+    if envelope.get("format") != SECRETS_FORMAT or envelope.get("version") != SECRETS_VERSION:
+        raise SyncError("encrypted secrets file has unsupported format or version")
+    try:
+        salt = base64.urlsafe_b64decode(str(envelope["salt"]).encode("ascii"))
+        ciphertext = str(envelope["ciphertext"]).encode("ascii")
+    except (KeyError, ValueError) as exc:
+        raise SyncError("encrypted secrets file is missing required fields") from exc
+    try:
+        plaintext = _secrets_fernet(passphrase, salt).decrypt(ciphertext)
+    except Exception as exc:
+        raise SyncError("encrypted secrets could not be decrypted with the provided passphrase") from exc
+    return plaintext.decode("utf-8")
+
+
+def _secrets_fernet(passphrase: str, salt: bytes):
+    try:
+        from cryptography.fernet import Fernet
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+    except ImportError as exc:
+        raise SyncError("encrypted secrets sync requires cryptography to be installed") from exc
+
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        iterations=390_000,
+    )
+    key = base64.urlsafe_b64encode(kdf.derive(passphrase.encode("utf-8")))
+    return Fernet(key)
 
 
 def split_config_for_export(config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
@@ -1566,6 +1728,11 @@ def _apply_plan(result: SyncResult) -> None:
         elif op["_kind"] == "bytes":
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(op["_source"], target)
+        if target.name == ".env":
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
         result.files_written.append(op["target"])
 
 

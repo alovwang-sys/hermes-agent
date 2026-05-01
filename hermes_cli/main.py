@@ -5016,6 +5016,39 @@ def cmd_sync(args):
     run_sync(args)
 
 
+def _run_profile_sync_automation(event: str, args) -> None:
+    """Run opt-in profile sync automation without failing the foreground command."""
+    if getattr(args, "ignore_user_config", False):
+        return
+    try:
+        from hermes_cli.config import load_config
+        from hermes_cli.sync import run_sync_automation_event
+
+        result = run_sync_automation_event(event, config=load_config())
+    except Exception:
+        logger.debug("profile sync automation failed", exc_info=True)
+        return
+
+    if result.details.get("skipped"):
+        return
+    if result.warnings:
+        print(f"Profile sync {event} warnings:", file=sys.stderr)
+        for warning in result.warnings:
+            print(f"  {warning}", file=sys.stderr)
+    if not result.ok:
+        print(f"Profile sync {event} failed:", file=sys.stderr)
+        for error in result.errors:
+            print(f"  {error}", file=sys.stderr)
+
+
+def _run_chat_with_profile_sync(args) -> None:
+    _run_profile_sync_automation("startup", args)
+    try:
+        cmd_chat(args)
+    finally:
+        _run_profile_sync_automation("exit", args)
+
+
 def cmd_version(args):
     """Show version."""
     print(f"Hermes Agent v{__version__} ({__release_date__})")
@@ -10429,7 +10462,7 @@ Examples:
         ]:
             if not hasattr(args, attr):
                 setattr(args, attr, default)
-        cmd_chat(args)
+        _run_chat_with_profile_sync(args)
         return
 
     # Default to chat if no command specified
@@ -10446,12 +10479,18 @@ Examples:
         ]:
             if not hasattr(args, attr):
                 setattr(args, attr, default)
-        cmd_chat(args)
+        _run_chat_with_profile_sync(args)
         return
 
     # Execute the command
     if hasattr(args, "func"):
-        args.func(args)
+        if args.command == "chat":
+            _run_chat_with_profile_sync(args)
+        elif args.command == "config" and getattr(args, "config_command", None) == "set":
+            args.func(args)
+            _run_profile_sync_automation("config_change", args)
+        else:
+            args.func(args)
     else:
         parser.print_help()
 

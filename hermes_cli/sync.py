@@ -8,8 +8,8 @@ secrets.
 
 from __future__ import annotations
 
-import hashlib
 import copy
+import hashlib
 import json
 import os
 import platform
@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +36,7 @@ MEMORY_CREATED_AT = "1970-01-01T00:00:00Z"
 DEFAULT_SYNC_BRANCH = "main"
 SYNC_CONFIG_RELATIVE = Path("sync/config.yaml")
 SYNC_REPO_RELATIVE = Path("sync/repo")
+SYNC_AUTOMATION_STATE_RELATIVE = Path("sync/automation_state.json")
 
 _MISSING = object()
 
@@ -95,6 +97,7 @@ _DEVICE_ROOT_KEYS = frozenset(
         "file_read_max_chars",
         "tool_output",
         "honcho",
+        "sync",
     }
 )
 
@@ -680,6 +683,126 @@ def push_git_sync(
         result.ok = False
         result.errors.append(str(exc))
     return result
+
+
+def run_sync_automation_event(
+    event: str,
+    *,
+    config: dict[str, Any],
+    hermes_home: Path | None = None,
+    now: float | None = None,
+) -> SyncResult:
+    """Run an opt-in profile sync automation event.
+
+    Automation is deliberately event-driven and never runs in the background.
+    Callers invoke ``startup`` before creating an agent conversation and
+    ``exit`` / ``config_change`` after user-facing work has completed.
+    """
+    hermes_home = hermes_home or get_hermes_home()
+    now = time.time() if now is None else now
+    result = SyncResult(repo=hermes_home / SYNC_REPO_RELATIVE)
+    result.details["automation_event"] = event
+
+    settings = _sync_automation_settings(config)
+    if event == "startup":
+        if not settings["pull_on_startup"]:
+            result.details["skipped"] = "disabled"
+            return result
+        pulled = pull_git_sync(hermes_home=hermes_home)
+        pulled.details["automation_event"] = event
+        return pulled
+
+    if event == "exit":
+        enabled = settings["push_on_exit"]
+    elif event == "config_change":
+        enabled = settings["push_on_config_change"]
+    else:
+        result.details["skipped"] = "unsupported_event"
+        return result
+
+    if not enabled:
+        result.details["skipped"] = "disabled"
+        return result
+    if _sync_automation_debounced(hermes_home, settings["debounce_seconds"], now):
+        result.details["skipped"] = "debounced"
+        return result
+
+    pushed = push_git_sync(hermes_home=hermes_home)
+    pushed.details["automation_event"] = event
+    if pushed.ok:
+        _write_sync_automation_state(
+            hermes_home,
+            {
+                "last_push_at": now,
+                "last_push_event": event,
+            },
+        )
+    return pushed
+
+
+def _sync_automation_settings(config: dict[str, Any]) -> dict[str, Any]:
+    sync_config = config.get("sync", {})
+    if not isinstance(sync_config, dict):
+        sync_config = {}
+    automation = sync_config.get("automation", {})
+    if not isinstance(automation, dict):
+        automation = {}
+    return {
+        "pull_on_startup": _config_bool(automation.get("pull_on_startup"), False),
+        "push_on_exit": _config_bool(automation.get("push_on_exit"), False),
+        "push_on_config_change": _config_bool(
+            automation.get("push_on_config_change"),
+            False,
+        ),
+        "debounce_seconds": _config_nonnegative_int(
+            automation.get("debounce_seconds"),
+            300,
+        ),
+    }
+
+
+def _config_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    if value is None:
+        return default
+    return bool(value)
+
+
+def _config_nonnegative_int(value: Any, default: int) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(0, parsed)
+
+
+def _sync_automation_debounced(hermes_home: Path, debounce_seconds: int, now: float) -> bool:
+    if debounce_seconds <= 0:
+        return False
+    state = _read_sync_automation_state(hermes_home)
+    last_push_at = state.get("last_push_at")
+    if not isinstance(last_push_at, (int, float)):
+        return False
+    return now - float(last_push_at) < debounce_seconds
+
+
+def _read_sync_automation_state(hermes_home: Path) -> dict[str, Any]:
+    path = hermes_home / SYNC_AUTOMATION_STATE_RELATIVE
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_sync_automation_state(hermes_home: Path, state: dict[str, Any]) -> None:
+    path = hermes_home / SYNC_AUTOMATION_STATE_RELATIVE
+    _atomic_text_write(path, json.dumps(state, sort_keys=True) + "\n")
 
 
 def split_config_for_export(config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], list[str]]:

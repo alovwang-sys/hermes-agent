@@ -8948,6 +8948,78 @@ Examples:
         required=True,
         help="Sync repo directory to validate",
     )
+
+    sync_init = sync_subparsers.add_parser(
+        "init",
+        help="Configure a Git-backed sync repository",
+    )
+    sync_init_subparsers = sync_init.add_subparsers(dest="sync_provider")
+    sync_init_github = sync_init_subparsers.add_parser(
+        "github",
+        help="Use a GitHub repository as the sync backend",
+    )
+    sync_init_github.add_argument(
+        "--repo",
+        required=True,
+        help="GitHub owner/repo, Git URL, file:// URL, or local path",
+    )
+    sync_init_github.add_argument(
+        "--dir",
+        dest="repo_dir",
+        help="Local sync checkout directory (default: HERMES_HOME/sync/repo)",
+    )
+    sync_init_github.add_argument(
+        "--branch",
+        default="main",
+        help="Git branch to use for sync (default: main)",
+    )
+    sync_init_github.add_argument(
+        "--device-id",
+        help="Device identifier for device-local config (default: derived from host)",
+    )
+
+    sync_status = sync_subparsers.add_parser(
+        "status",
+        help="Show configured Git sync status",
+    )
+    sync_status.set_defaults(sync_action="status")
+
+    sync_pull = sync_subparsers.add_parser(
+        "pull",
+        help="Pull Git sync state and import it into this profile",
+    )
+    sync_pull.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the local import plan without changing profile files",
+    )
+    sync_pull.add_argument(
+        "--force",
+        action="store_true",
+        help="Discard dirty sync checkout changes before pulling",
+    )
+    sync_pull.add_argument(
+        "--device-id",
+        help="Device identifier for device-local config (default: from sync config)",
+    )
+
+    sync_push = sync_subparsers.add_parser(
+        "push",
+        help="Export this profile, commit it, and push Git sync state",
+    )
+    sync_push.add_argument(
+        "--force",
+        action="store_true",
+        help="Discard dirty sync checkout changes before exporting",
+    )
+    sync_push.add_argument(
+        "--message",
+        help="Commit message for profile sync changes",
+    )
+    sync_push.add_argument(
+        "--device-id",
+        help="Device identifier for device-local config (default: from sync config)",
+    )
     sync_parser.set_defaults(func=cmd_sync)
 
     # =========================================================================

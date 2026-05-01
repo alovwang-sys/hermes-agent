@@ -14,6 +14,7 @@ import os
 import platform
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -30,6 +31,9 @@ from utils import atomic_yaml_write
 SYNC_FORMAT = "hermes-profile-sync"
 SYNC_VERSION = 1
 MEMORY_CREATED_AT = "1970-01-01T00:00:00Z"
+DEFAULT_SYNC_BRANCH = "main"
+SYNC_CONFIG_RELATIVE = Path("sync/config.yaml")
+SYNC_REPO_RELATIVE = Path("sync/repo")
 
 _MISSING = object()
 
@@ -118,6 +122,7 @@ _SECRET_VALUE_PATTERNS = (
     re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
 )
+_URL_CREDENTIAL_RE = re.compile(r"(?P<scheme>https?://)(?P<userinfo>[^/@\s]+(?::[^/@\s]*)?@)")
 
 _FORBIDDEN_NAMES = frozenset(
     {
@@ -164,6 +169,7 @@ class SyncResult:
     plan: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    details: dict[str, Any] = field(default_factory=dict)
 
     def as_plan_dict(self) -> dict[str, Any]:
         return {
@@ -172,6 +178,7 @@ class SyncResult:
             "operations": self.plan,
             "warnings": self.warnings,
             "errors": self.errors,
+            "details": self.details,
         }
 
 
@@ -206,12 +213,54 @@ def run_sync(args) -> None:
             if not result.ok:
                 sys.exit(1)
             return
+
+        if action == "init":
+            result = init_git_sync(
+                getattr(args, "sync_provider", None),
+                getattr(args, "repo", None),
+                repo_dir=Path(args.repo_dir) if getattr(args, "repo_dir", None) else None,
+                branch=getattr(args, "branch", DEFAULT_SYNC_BRANCH),
+                device_id=getattr(args, "device_id", None),
+            )
+            _print_git_result("Initialized Git sync", result)
+            if not result.ok:
+                sys.exit(1)
+            return
+
+        if action == "status":
+            result = status_git_sync()
+            _print_git_result("Git sync status", result)
+            if not result.ok:
+                sys.exit(1)
+            return
+
+        if action == "pull":
+            result = pull_git_sync(
+                dry_run=bool(getattr(args, "dry_run", False)),
+                force=bool(getattr(args, "force", False)),
+                device_id=getattr(args, "device_id", None),
+            )
+            _print_git_result("Pulled Git sync", result)
+            if not result.ok:
+                sys.exit(1)
+            return
+
+        if action == "push":
+            result = push_git_sync(
+                force=bool(getattr(args, "force", False)),
+                device_id=getattr(args, "device_id", None),
+                message=getattr(args, "message", None),
+            )
+            _print_git_result("Pushed Git sync", result)
+            if not result.ok:
+                sys.exit(1)
+            return
     except SyncError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
     print(
-        "usage: hermes sync {export,import,doctor} ...",
+        "usage: hermes sync {export,import,doctor,init,status,pull,push} ...",
         file=sys.stderr,
     )
     sys.exit(2)
@@ -403,6 +452,220 @@ def doctor_sync_repo(repo_dir: Path) -> SyncResult:
     return result
 
 
+def init_git_sync(
+    provider: str | None,
+    repo: str | None,
+    *,
+    hermes_home: Path | None = None,
+    repo_dir: Path | None = None,
+    branch: str = DEFAULT_SYNC_BRANCH,
+    device_id: str | None = None,
+) -> SyncResult:
+    """Configure a Git-backed profile sync checkout for the active profile."""
+    hermes_home = hermes_home or get_hermes_home()
+    branch = _normalize_branch(branch)
+    repo_dir = (repo_dir or hermes_home / SYNC_REPO_RELATIVE).expanduser().resolve()
+    result = SyncResult(repo=repo_dir)
+
+    try:
+        if provider != "github":
+            raise SyncError("sync init currently supports only the github backend")
+        if not repo:
+            raise SyncError("sync init github requires --repo <owner/repo>")
+
+        remote_url = resolve_git_remote_url(provider, repo)
+        device = normalize_device_id(device_id or default_device_id(hermes_home))
+        _prepare_git_checkout(remote_url, repo_dir, branch)
+
+        config_path = _sync_config_path(hermes_home)
+        config = {
+            "provider": provider,
+            "repo": repo,
+            "remote_url": remote_url,
+            "local_dir": str(repo_dir),
+            "branch": branch,
+            "device_id": device,
+            "initialized_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        }
+        _write_yaml_file(config_path, config)
+        result.files_written.append(_display_local_path(config_path, hermes_home))
+        result.details.update(_git_sync_details(config, repo_dir))
+
+        if (repo_dir / "manifest.yaml").exists():
+            doctor = doctor_sync_repo(repo_dir)
+            result.warnings.extend(doctor.warnings)
+            result.errors.extend(doctor.errors)
+            result.ok = doctor.ok
+    except SyncError as exc:
+        result.ok = False
+        result.errors.append(str(exc))
+    return result
+
+
+def status_git_sync(
+    *,
+    hermes_home: Path | None = None,
+    fetch: bool = True,
+) -> SyncResult:
+    """Return the configured Git sync checkout status."""
+    hermes_home = hermes_home or get_hermes_home()
+    try:
+        config = _load_sync_config(hermes_home)
+    except SyncError as exc:
+        result = SyncResult(repo=hermes_home / SYNC_REPO_RELATIVE, ok=False)
+        result.errors.append(str(exc))
+        return result
+
+    repo_dir = _sync_repo_dir_from_config(config)
+    result = SyncResult(repo=repo_dir)
+    try:
+        _ensure_is_git_repo(repo_dir)
+        branch = _sync_branch_from_config(config)
+        if fetch:
+            fetch_result = _run_git(["fetch", "--quiet", "origin", branch], cwd=repo_dir, check=False)
+            if fetch_result.returncode != 0:
+                result.warnings.append(_format_git_warning("fetch", fetch_result))
+
+        result.details.update(_git_sync_details(config, repo_dir))
+        result.details["dirty"] = _git_is_dirty(repo_dir)
+        result.details.update(_git_ahead_behind(repo_dir, branch))
+
+        manifest_path = repo_dir / "manifest.yaml"
+        if manifest_path.exists():
+            doctor = doctor_sync_repo(repo_dir)
+            result.warnings.extend(doctor.warnings)
+            result.errors.extend(doctor.errors)
+        else:
+            result.warnings.append("sync repo has no manifest.yaml yet; run hermes sync push")
+        result.ok = not result.errors
+    except SyncError as exc:
+        result.ok = False
+        result.errors.append(str(exc))
+    return result
+
+
+def pull_git_sync(
+    *,
+    hermes_home: Path | None = None,
+    dry_run: bool = False,
+    force: bool = False,
+    device_id: str | None = None,
+) -> SyncResult:
+    """Pull the configured Git sync repo and import its profile state."""
+    hermes_home = hermes_home or get_hermes_home()
+    try:
+        config = _load_sync_config(hermes_home)
+    except SyncError as exc:
+        result = SyncResult(repo=hermes_home / SYNC_REPO_RELATIVE, ok=False)
+        result.errors.append(str(exc))
+        return result
+
+    repo_dir = _sync_repo_dir_from_config(config)
+    result = SyncResult(repo=repo_dir)
+    try:
+        _ensure_is_git_repo(repo_dir)
+        branch = _sync_branch_from_config(config)
+        if _git_is_dirty(repo_dir):
+            if not force:
+                raise SyncError(
+                    "sync repo is dirty; commit or discard changes before pull, "
+                    "or rerun with --force to discard the sync checkout changes"
+                )
+            _discard_repo_changes(repo_dir)
+
+        _run_git(["fetch", "origin", branch], cwd=repo_dir)
+        if _git_ref_exists(repo_dir, f"refs/remotes/origin/{branch}"):
+            if _git_has_head(repo_dir):
+                _run_git(["merge", "--ff-only", f"origin/{branch}"], cwd=repo_dir)
+            else:
+                _run_git(["checkout", "-B", branch, f"origin/{branch}"], cwd=repo_dir)
+        else:
+            raise SyncError(f"remote branch origin/{branch} was not found")
+
+        device = normalize_device_id(device_id or config.get("device_id") or default_device_id(hermes_home))
+        imported = import_profile_sync(repo_dir, hermes_home=hermes_home, dry_run=dry_run, device_id=device)
+        result.ok = imported.ok
+        result.files_written.extend(imported.files_written)
+        result.plan.extend(imported.plan)
+        result.warnings.extend(imported.warnings)
+        result.errors.extend(imported.errors)
+        result.details.update(_git_sync_details(config, repo_dir))
+        result.details["dry_run"] = dry_run
+        result.details.update(_git_ahead_behind(repo_dir, branch))
+    except SyncError as exc:
+        result.ok = False
+        result.errors.append(str(exc))
+    return result
+
+
+def push_git_sync(
+    *,
+    hermes_home: Path | None = None,
+    force: bool = False,
+    device_id: str | None = None,
+    message: str | None = None,
+) -> SyncResult:
+    """Export the active profile, commit it to the sync repo, and push."""
+    hermes_home = hermes_home or get_hermes_home()
+    try:
+        config = _load_sync_config(hermes_home)
+    except SyncError as exc:
+        result = SyncResult(repo=hermes_home / SYNC_REPO_RELATIVE, ok=False)
+        result.errors.append(str(exc))
+        return result
+
+    repo_dir = _sync_repo_dir_from_config(config)
+    result = SyncResult(repo=repo_dir)
+    try:
+        _ensure_is_git_repo(repo_dir)
+        branch = _sync_branch_from_config(config)
+        _ensure_git_branch(repo_dir, branch)
+        if _git_is_dirty(repo_dir):
+            if not force:
+                raise SyncError(
+                    "sync repo is dirty; commit or discard changes before push, "
+                    "or rerun with --force to discard the sync checkout changes"
+                )
+            _discard_repo_changes(repo_dir)
+
+        device = normalize_device_id(device_id or config.get("device_id") or default_device_id(hermes_home))
+        exported = export_profile_sync(repo_dir, hermes_home=hermes_home, device_id=device)
+        result.ok = exported.ok
+        result.files_written.extend(exported.files_written)
+        result.warnings.extend(exported.warnings)
+        result.errors.extend(exported.errors)
+        if not exported.ok:
+            return result
+
+        if not _git_is_dirty(repo_dir):
+            result.details.update(_git_sync_details(config, repo_dir))
+            result.details["pushed"] = False
+            result.details["message"] = "no profile changes to push"
+            return result
+
+        _run_git(["add", "-A"], cwd=repo_dir)
+        if _git_has_staged_changes(repo_dir):
+            commit_message = message or f"Sync Hermes profile from {device}"
+            _run_git(
+                ["commit", "-m", commit_message],
+                cwd=repo_dir,
+                git_options=[
+                    "-c",
+                    "user.name=Hermes Sync",
+                    "-c",
+                    "user.email=hermes-sync@localhost",
+                ],
+            )
+        _run_git(["push", "origin", branch], cwd=repo_dir)
+        result.details.update(_git_sync_details(config, repo_dir))
+        result.details["pushed"] = True
+        result.details.update(_git_ahead_behind(repo_dir, branch))
+    except SyncError as exc:
+        result.ok = False
+        result.errors.append(str(exc))
+    return result
+
+
 def split_config_for_export(config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
     """Split raw config into portable and device-local sync config maps."""
     portable: dict[str, Any] = {}
@@ -446,6 +709,211 @@ def default_device_id(hermes_home: Path) -> str:
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", host.lower()).strip("-") or "device"
     digest = hashlib.sha256(str(hermes_home.expanduser().resolve()).encode("utf-8")).hexdigest()[:8]
     return f"{slug}-{digest}"
+
+
+def resolve_git_remote_url(provider: str, repo: str) -> str:
+    """Resolve a sync backend repo argument to a Git remote URL."""
+    repo = repo.strip()
+    if not repo:
+        raise SyncError("sync repo cannot be empty")
+    if repo.startswith(("https://", "http://", "ssh://", "git@", "file://")):
+        return repo
+    if repo.startswith(("~", ".", "/")):
+        return str(Path(repo).expanduser())
+    if provider == "github":
+        normalized = repo.rstrip("/")
+        if normalized.endswith(".git"):
+            normalized = normalized[:-4]
+        if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", normalized):
+            return f"https://github.com/{normalized}.git"
+    raise SyncError("github sync repo must be owner/repo, a Git URL, or a local path")
+
+
+def _normalize_branch(branch: str | None) -> str:
+    value = (branch or DEFAULT_SYNC_BRANCH).strip()
+    if not value:
+        raise SyncError("sync branch cannot be empty")
+    if re.search(r"[\s~^:?*\\[]", value) or value.startswith(("-", ".")) or value.endswith((".", "/")):
+        raise SyncError(f"invalid sync branch: {value}")
+    return value
+
+
+def _sync_config_path(hermes_home: Path) -> Path:
+    return hermes_home / SYNC_CONFIG_RELATIVE
+
+
+def _load_sync_config(hermes_home: Path) -> dict[str, Any]:
+    path = _sync_config_path(hermes_home)
+    if not path.exists():
+        raise SyncError("sync is not initialized; run hermes sync init github --repo <owner/repo>")
+    config = _read_yaml_file(path, required=True)
+    if config.get("provider") != "github":
+        raise SyncError("sync config has unsupported provider")
+    if not config.get("remote_url"):
+        raise SyncError("sync config is missing remote_url")
+    if not config.get("local_dir"):
+        raise SyncError("sync config is missing local_dir")
+    return config
+
+
+def _sync_repo_dir_from_config(config: dict[str, Any]) -> Path:
+    return Path(str(config["local_dir"])).expanduser().resolve()
+
+
+def _sync_branch_from_config(config: dict[str, Any]) -> str:
+    return _normalize_branch(str(config.get("branch") or DEFAULT_SYNC_BRANCH))
+
+
+def _prepare_git_checkout(remote_url: str, repo_dir: Path, branch: str) -> None:
+    repo_dir = repo_dir.expanduser().resolve()
+    if (repo_dir / ".git").exists():
+        _ensure_origin_remote(repo_dir, remote_url)
+        _ensure_git_branch(repo_dir, branch)
+        return
+
+    if repo_dir.exists() and any(repo_dir.iterdir()):
+        raise SyncError(f"sync repo directory exists but is not a Git checkout: {repo_dir}")
+
+    repo_dir.parent.mkdir(parents=True, exist_ok=True)
+    clone = _run_git(["clone", remote_url, str(repo_dir)], cwd=repo_dir.parent, check=False)
+    if clone.returncode != 0:
+        raise SyncError(_format_git_failure("clone", clone))
+    _ensure_origin_remote(repo_dir, remote_url)
+    _ensure_git_branch(repo_dir, branch)
+
+
+def _ensure_is_git_repo(repo_dir: Path) -> None:
+    if not (repo_dir / ".git").exists():
+        raise SyncError(f"sync repo is not a Git checkout: {repo_dir}")
+
+
+def _ensure_origin_remote(repo_dir: Path, remote_url: str) -> None:
+    existing = _run_git(["remote", "get-url", "origin"], cwd=repo_dir, check=False)
+    if existing.returncode == 0:
+        if existing.stdout.strip() != remote_url:
+            _run_git(["remote", "set-url", "origin", remote_url], cwd=repo_dir)
+        return
+    _run_git(["remote", "add", "origin", remote_url], cwd=repo_dir)
+
+
+def _ensure_git_branch(repo_dir: Path, branch: str) -> None:
+    if not _git_has_head(repo_dir):
+        if _git_ref_exists(repo_dir, f"refs/remotes/origin/{branch}"):
+            _run_git(["checkout", "-B", branch, f"origin/{branch}"], cwd=repo_dir)
+        else:
+            _run_git(["checkout", "-B", branch], cwd=repo_dir)
+        return
+
+    current = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_dir).stdout.strip()
+    if current == branch:
+        return
+    if _git_ref_exists(repo_dir, f"refs/heads/{branch}"):
+        _run_git(["checkout", branch], cwd=repo_dir)
+    elif _git_ref_exists(repo_dir, f"refs/remotes/origin/{branch}"):
+        _run_git(["checkout", "-B", branch, f"origin/{branch}"], cwd=repo_dir)
+    else:
+        _run_git(["checkout", "-B", branch], cwd=repo_dir)
+
+
+def _git_has_head(repo_dir: Path) -> bool:
+    return _run_git(["rev-parse", "--verify", "HEAD"], cwd=repo_dir, check=False).returncode == 0
+
+
+def _git_ref_exists(repo_dir: Path, ref: str) -> bool:
+    return _run_git(["show-ref", "--verify", "--quiet", ref], cwd=repo_dir, check=False).returncode == 0
+
+
+def _git_is_dirty(repo_dir: Path) -> bool:
+    status = _run_git(["status", "--porcelain"], cwd=repo_dir)
+    return bool(status.stdout.strip())
+
+
+def _git_has_staged_changes(repo_dir: Path) -> bool:
+    diff = _run_git(["diff", "--cached", "--quiet"], cwd=repo_dir, check=False)
+    return diff.returncode == 1
+
+
+def _git_ahead_behind(repo_dir: Path, branch: str) -> dict[str, int | None]:
+    if not _git_has_head(repo_dir) or not _git_ref_exists(repo_dir, f"refs/remotes/origin/{branch}"):
+        return {"ahead": None, "behind": None}
+    counts = _run_git(
+        ["rev-list", "--left-right", "--count", f"origin/{branch}...HEAD"],
+        cwd=repo_dir,
+        check=False,
+    )
+    if counts.returncode != 0:
+        return {"ahead": None, "behind": None}
+    parts = counts.stdout.strip().split()
+    if len(parts) != 2:
+        return {"ahead": None, "behind": None}
+    behind, ahead = int(parts[0]), int(parts[1])
+    return {"ahead": ahead, "behind": behind}
+
+
+def _discard_repo_changes(repo_dir: Path) -> None:
+    if _git_has_head(repo_dir):
+        _run_git(["reset", "--hard", "HEAD"], cwd=repo_dir)
+        _run_git(["clean", "-fd"], cwd=repo_dir)
+        return
+    for child in repo_dir.iterdir():
+        if child.name == ".git":
+            continue
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+
+
+def _git_sync_details(config: dict[str, Any], repo_dir: Path) -> dict[str, Any]:
+    return {
+        "provider": config.get("provider"),
+        "repo": _redact_url_credentials(config.get("repo")),
+        "remote_url": _redact_url_credentials(config.get("remote_url")),
+        "local_dir": str(repo_dir),
+        "branch": config.get("branch") or DEFAULT_SYNC_BRANCH,
+        "device_id": config.get("device_id"),
+    }
+
+
+def _run_git(
+    args: list[str],
+    *,
+    cwd: Path,
+    check: bool = True,
+    git_options: list[str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    cmd = ["git"]
+    if git_options:
+        cmd.extend(git_options)
+    cmd.extend(args)
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        raise SyncError("git is not installed or not in PATH") from exc
+    if check and result.returncode != 0:
+        raise SyncError(_format_git_failure(" ".join(args), result))
+    return result
+
+
+def _format_git_failure(action: str, result: subprocess.CompletedProcess[str]) -> str:
+    detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
+    return _redact_url_credentials(f"git {action} failed: {detail}")
+
+
+def _format_git_warning(action: str, result: subprocess.CompletedProcess[str]) -> str:
+    detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
+    return _redact_url_credentials(f"git {action} warning: {detail}")
+
+
+def _redact_url_credentials(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    return _URL_CREDENTIAL_RE.sub(r"\g<scheme>***@", value)
 
 
 def is_forbidden_sync_path(rel_path: Path) -> bool:
@@ -934,15 +1402,37 @@ def _print_doctor_result(result: SyncResult) -> None:
     _print_warnings_errors(result)
 
 
+def _print_git_result(label: str, result: SyncResult) -> None:
+    print(label + ":")
+    public = {
+        "ok": result.ok,
+        "repo": str(result.repo),
+        "files_written": result.files_written,
+        "operations": [
+            {
+                key: _redact_url_credentials(value)
+                for key, value in op.items()
+                if not key.startswith("_") and value is not None
+            }
+            for op in result.plan
+        ],
+        "details": result.details,
+        "warnings": [_redact_url_credentials(warning) for warning in result.warnings],
+        "errors": [_redact_url_credentials(error) for error in result.errors],
+    }
+    print(json.dumps(public, indent=2, sort_keys=True))
+    _print_warnings_errors(result)
+
+
 def _print_warnings_errors(result: SyncResult) -> None:
     if result.warnings:
         print("Warnings:")
         for warning in result.warnings:
-            print(f"  {warning}")
+            print(f"  {_redact_url_credentials(warning)}")
     if result.errors:
         print("Errors:", file=sys.stderr)
         for error in result.errors:
-            print(f"  {error}", file=sys.stderr)
+            print(f"  {_redact_url_credentials(error)}", file=sys.stderr)
 
 
 def _public_plan(result: SyncResult) -> dict[str, Any]:

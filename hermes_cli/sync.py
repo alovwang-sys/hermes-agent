@@ -193,6 +193,40 @@ class SyncResult:
 def run_sync(args) -> None:
     """Argparse entry point for ``hermes sync``."""
     action = getattr(args, "sync_action", None)
+    _run_profile_transfer_command(
+        action,
+        args,
+        usage="hermes sync {export,import,doctor,init,status,pull,push} ...",
+        allow_git=True,
+    )
+
+
+def run_migrate(args) -> None:
+    """Argparse entry point for ``hermes migrate``.
+
+    ``sync`` remains the implementation substrate; ``migrate`` is the
+    first-class workflow for moving portable Hermes profile state between
+    machines.
+    """
+    action = getattr(args, "migrate_action", None)
+    if action == "verify":
+        action = "doctor"
+    _run_profile_transfer_command(
+        action,
+        args,
+        usage="hermes migrate {export,import,verify,doctor} ...",
+        allow_git=False,
+    )
+
+
+def _run_profile_transfer_command(
+    action: str | None,
+    args,
+    *,
+    usage: str,
+    allow_git: bool,
+) -> None:
+    """Dispatch shared portable profile transfer commands."""
     try:
         if action == "export":
             result = export_profile_sync(
@@ -234,7 +268,7 @@ def run_sync(args) -> None:
                 sys.exit(1)
             return
 
-        if action == "init":
+        if allow_git and action == "init":
             result = init_git_sync(
                 getattr(args, "sync_provider", None),
                 getattr(args, "repo", None),
@@ -247,14 +281,14 @@ def run_sync(args) -> None:
                 sys.exit(1)
             return
 
-        if action == "status":
+        if allow_git and action == "status":
             result = status_git_sync()
             _print_git_result("Git sync status", result)
             if not result.ok:
                 sys.exit(1)
             return
 
-        if action == "pull":
+        if allow_git and action == "pull":
             result = pull_git_sync(
                 dry_run=bool(getattr(args, "dry_run", False)),
                 force=bool(getattr(args, "force", False)),
@@ -265,7 +299,7 @@ def run_sync(args) -> None:
                 sys.exit(1)
             return
 
-        if action == "push":
+        if allow_git and action == "push":
             result = push_git_sync(
                 force=bool(getattr(args, "force", False)),
                 device_id=getattr(args, "device_id", None),
@@ -280,7 +314,7 @@ def run_sync(args) -> None:
         sys.exit(1)
 
     print(
-        "usage: hermes sync {export,import,doctor,init,status,pull,push} ...",
+        f"usage: {usage}",
         file=sys.stderr,
     )
     sys.exit(2)
